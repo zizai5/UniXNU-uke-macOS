@@ -22,6 +22,10 @@ on:
           # upstream's own 27.3 profile, the identity [ipsw] declares -> uke_defconfig (no archives).
           - macos-27.3-26C5035r
         default: macos-27.3-uke
+      data_seed_run:
+        description: "Run id holding the uke-macos-data-seed-192g artifact (optional; macOS payload needs it)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -133,13 +137,32 @@ jobs:
             exit 1
           fi
 
+      - name: Download and verify Data seed
+        if: inputs.data_seed_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DATA_SEED_RUN: ${{ inputs.data_seed_run }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/data-seed"
+          gh run download "$DATA_SEED_RUN" -R "$GITHUB_REPOSITORY" -n uke-macos-data-seed-192g -D "$RUNNER_TEMP/data-seed"
+          seed=$(find "$RUNNER_TEMP/data-seed" -name data.dbr | head -n 1)
+          test -f "$seed"
+          expected=$(find "$RUNNER_TEMP/data-seed" -name 'data.dbr.sha256' -exec awk '{print $1}' {} \; | head -n 1)
+          actual=$(shasum -a 256 "$seed" | awk '{print $1}')
+          [ "$expected" = "$actual" ] || { echo "data seed sha256 mismatch: expected $expected got $actual"; exit 1; }
+          echo "DATA_SEED=$seed" >> "$GITHUB_ENV"
       - name: package
         working-directory: device
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
           GITHUB_TOKEN: ${{ github.token }}
           OS_PROFILE: ${{ inputs.os }}
-        run: scripts/package.sh --os "$OS_PROFILE" --uefi ../uefi-uke
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ -n "${DATA_SEED:-}" ]; then extra+=(--data-ramdisk "$DATA_SEED"); fi
+          scripts/package.sh --os "$OS_PROFILE" --uefi ../uefi-uke "${extra[@]}"
 
       - name: images
         uses: actions/upload-artifact@v4
