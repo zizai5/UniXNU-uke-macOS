@@ -91,7 +91,8 @@ jobs:
           import json, urllib.request
           rel = json.load(urllib.request.urlopen('https://api.github.com/repos/blacktop/ipsw/releases/latest'))
           url = next(a['browser_download_url'] for a in rel['assets']
-                     if 'linux' in a['name'] and 'x86_64' in a['name'] and a['name'].endswith('.tar.gz'))
+                     if a['name'].startswith('ipsw_') and 'linux' in a['name']
+                     and 'x86_64' in a['name'] and a['name'].endswith('.tar.gz'))
           print(url)
           PY
           mkdir -p /tmp/ipsw-extract

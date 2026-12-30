@@ -1,0 +1,88 @@
+name: fetch-uke-vendor-boot
+
+# Extract the stock vendor_boot.img (plus boot.img / dtbo.img for rollback) from the official
+# Xiaomi CN fastboot ROM matching the tablet's current HyperOS build, on ubuntu-latest. The
+# ~9.23 GiB .tgz is downloaded from Xiaomi's public CDN to /mnt and only the needed partition
+# images are kept and uploaded as small artifacts. vendor_boot.img is the base that
+# scripts/patch-vendor-boot.py (unixnu vendor_boot) rebuilds with the UniXNU payload ramdisk.
+# These are publicly distributed stock ROM partitions (not committed to git); short retention.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rom_url:
+        description: 'Official Xiaomi fastboot ROM .tgz URL (CN, matching the tablet build)'
+        required: true
+        default: 'https://cdnorg.d.miui.com/OS3.0.301.0.WOZCNXM/uke_images_OS3.0.301.0.WOZCNXM_20260316.0000.00_16.0_cn_dcf45a801b.tgz'
+      version_label:
+        description: 'Version label for the artifact name'
+        required: true
+        default: 'OS3.0.301.0.WOZCNXM'
+
+permissions:
+  contents: read
+
+jobs:
+  vendor-boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Prepare /mnt workspace
+        run: |
+          set -euo pipefail
+          df -h / /mnt
+          sudo mkdir -p /mnt/rom /mnt/out
+          sudo chown -R "$(id -un):$(id -gn)" /mnt/rom /mnt/out
+
+      - name: Download the fastboot ROM from Xiaomi CDN
+        run: |
+          set -euo pipefail
+          URL="${{ inputs.rom_url }}"
+          echo "Downloading $URL"
+          curl -fL --retry 4 --retry-delay 5 -C - -o /mnt/rom/rom.tgz "$URL"
+          ls -lh /mnt/rom/rom.tgz
+          sha256sum /mnt/rom/rom.tgz | tee /mnt/out/rom.tgz.sha256
+
+      - name: List image members and extract vendor_boot / boot / dtbo
+        run: |
+          set -euo pipefail
+          echo "=== images/ members in the ROM ==="
+          tar tzf /mnt/rom/rom.tgz | grep -E '/images/(vendor_boot|boot|dtbo|vbmeta|vbmeta_system)\.img$' || true
+          tar xzf /mnt/rom/rom.tgz -C /mnt/rom --wildcards '*/images/vendor_boot.img' '*/images/boot.img' '*/images/dtbo.img'
+          find /mnt/rom -name 'vendor_boot.img' -o -name 'boot.img' -o -name 'dtbo.img' | while read -r f; do
+            cp -f "$f" /mnt/out/
+          done
+          ls -lh /mnt/out
+          test -f /mnt/out/vendor_boot.img
+          ( cd /mnt/out && sha256sum vendor_boot.img boot.img dtbo.img > images.sha256 )
+          # confirm VNDRBOOT v4 magic of the stock vendor_boot
+          python3 - <<'PY'
+          import struct
+          with open('/mnt/out/vendor_boot.img','rb') as f:
+              hdr = f.read(4096)
+          magic, ver, ps = struct.unpack_from('<8sII', hdr, 0)
+          print(f'vendor_boot magic={magic!r} version={ver} page_size={ps}')
+          assert magic == b'VNDRBOOT', 'not a VNDRBOOT image'
+          PY
+
+      - name: Upload stock vendor_boot base
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-stock-vendor-boot-${{ inputs.version_label }}
+          path: |
+            /mnt/out/vendor_boot.img
+            /mnt/out/images.sha256
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload stock boot / dtbo (rollback pair)
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-stock-boot-dtbo-${{ inputs.version_label }}
+          path: |
+            /mnt/out/boot.img
+            /mnt/out/dtbo.img
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 0
