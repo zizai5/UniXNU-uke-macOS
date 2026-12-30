@@ -55,15 +55,16 @@ jobs:
           path: device
           submodules: recursive
 
-      # The driver. Follows the macos branch tip like build-kernel-min / build-kernel-linux do:
-      # profiles/os/macos-27.3-uke exists in this fork only (upstream UniXNU/UniXNU carries
-      # macos-27.3-26C5035r and no uke profile). The old pin 1b9e53a2 (2026-11-11) predates the
-      # cshash-timebase-fixup XNU patch and fails "patch does not apply" on bsd/kern/ubc_subr.c.
+      # The driver. zizai5/UniXNU@macos-pkg-symbols = TongHuaQWQ/UniXNU macos tip + one fix:
+      # xnu_symbols.kernel_names() reads the LTO split (justlto + nonltolink.filelist) when a first
+      # bootstrap pass leaves no link.filelist, so release works on a fresh macOS runner (the Linux
+      # workflows synthesize that filelist workflow-side; release had no equivalent). The old pin
+      # 1b9e53a2 (2026-11-11) predates the cshash-timebase-fixup XNU patch ("patch does not apply").
       - name: Check out UniXNU
         uses: actions/checkout@v4
         with:
-          repository: TongHuaQWQ/UniXNU
-          ref: macos
+          repository: zizai5/UniXNU
+          ref: macos-pkg-symbols
           path: UniXNU
           submodules: recursive
 
