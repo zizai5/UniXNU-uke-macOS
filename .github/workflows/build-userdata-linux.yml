@@ -1,0 +1,301 @@
+name: build-uke-userdata-linux
+
+# Build the macOS 27.3 (26C5035r) userdata-root image for Xiaomi Pad 7 (uke) on ubuntu-latest.
+# The ~16.4 GiB raw SHNGROOT image carries the unchanged OS / SystemOS / App disk images plus the
+# three root-policy block tables (OS.vroot / SystemOS.vroot / App.vroot). macOS-only steps in the
+# upstream flow are made cross-platform here:
+#   * AEA decryption: core fork ipsw.py uses ipsw's pure-Go decryptor on non-Darwin (no /usr/bin/aea).
+#   * VerifiedRoot host library: tests/check.py is patched at runtime to build a .so with plain
+#     clang -shared -fPIC (instead of xcrun -dynamiclib) and to skip the iOS cross-compile check.
+#   * UDIF -> raw disk decoding uses udif.py (pure Python); the root tables are regenerated and
+#     gated against the committed signed headers' table_sha256 so they authenticate against the
+#     kernel bundle exactly. Big files live on /mnt (~60 GB); the image is split into <=8 GiB
+#     shards (GitHub artifact cap is 10 GB) and reassembled locally with sha256 verification.
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_repository:
+        description: 'Core UniXNU fork carrying the Linux AEA patch'
+        required: true
+        default: 'zizai5/UniXNU'
+      core_ref:
+        description: 'Core fork ref (branch with the ipsw.py pure-Go AEA patch)'
+        required: true
+        default: 'macos-pkg-symbols'
+
+permissions:
+  contents: read
+
+env:
+  UKE_CORE_REPO: ${{ inputs.core_repository || 'zizai5/UniXNU' }}
+  UKE_CORE_REF: ${{ inputs.core_ref || 'macos-pkg-symbols' }}
+  UNIXNU_OUT: /mnt/uo
+  UD_WORK: /mnt/ud
+
+jobs:
+  userdata-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out device repository
+        uses: actions/checkout@v4
+        with:
+          path: UniXNU-uke
+
+      - name: Check out UniXNU core fork (Linux AEA patch)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UKE_CORE_REPO }}
+          ref: ${{ env.UKE_CORE_REF }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: Check out the SM7675 SoC layer (feeds.toml sibling source)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > /tmp/sm7675.txt
+          import tomllib
+          d = tomllib.load(open('UniXNU-uke/feeds.toml', 'rb'))
+          s = next(x for x in d['source'] if x['name'] == 'sm7675')
+          print(s['git']); print(s['commit'])
+          PY
+          url=$(sed -n 1p /tmp/sm7675.txt); sha=$(sed -n 2p /tmp/sm7675.txt)
+          git init -q UniXNU-sm7675-common
+          git -C UniXNU-sm7675-common remote add origin "$url"
+          git -C UniXNU-sm7675-common fetch -q --depth 1 origin "$sha" || git -C UniXNU-sm7675-common fetch -q origin
+          git -C UniXNU-sm7675-common checkout -q "$sha"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Prepare /mnt workspace and report disk
+        run: |
+          set -euo pipefail
+          df -h / /mnt
+          sudo mkdir -p "$UNIXNU_OUT" "$UD_WORK"
+          sudo chown -R "$(id -un):$(id -gn)" "$UNIXNU_OUT" "$UD_WORK"
+
+      - name: Install host dependencies (clang, OpenSSL3, ipsw, lzfse)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            clang lld make libssl-dev uuid-dev zlib1g-dev libbz2-dev python3-yaml
+          clang --version | head -1
+          test -f /usr/include/openssl/evp.h
+          # ipsw: pure-Go AEA decryptor + key service client (cross-platform binary)
+          python3 - <<'PY' > /tmp/ipsw-url.txt
+          import json, urllib.request
+          rel = json.load(urllib.request.urlopen('https://api.github.com/repos/blacktop/ipsw/releases/latest'))
+          url = next(a['browser_download_url'] for a in rel['assets']
+                     if 'linux' in a['name'] and 'x86_64' in a['name'] and a['name'].endswith('.tar.gz'))
+          print(url)
+          PY
+          mkdir -p /tmp/ipsw-extract
+          curl -fsSL "$(cat /tmp/ipsw-url.txt)" | tar xz -C /tmp/ipsw-extract
+          sudo install "$(find /tmp/ipsw-extract -name ipsw -type f | head -1)" /usr/local/bin/ipsw
+          ipsw version
+          # lzfse: udif.py decodes LZFSE chunks with Apple's reference tool
+          git clone -q --depth 1 https://github.com/lzfse/lzfse /tmp/lzfse
+          make -C /tmp/lzfse >/dev/null
+          sudo install /tmp/lzfse/build/bin/lzfse /usr/local/bin/lzfse
+          echo "lzfse installed: $(command -v lzfse)"
+
+      - name: Cache the SM7675 SoC feed (unixnu fetch must precede ipsw fetch)
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu fetch sm7675 -D ../UniXNU-uke
+
+      - name: Fetch, decrypt (pure-Go AEA) and decode the three root disk images to raw
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, sys, hashlib, json
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from unixnu import cli, config
+          from unixnu.ipsw import Ipsw
+          from unixnu.udif import Image
+          args = cli.parser().parse_args(['build', 'userdata', '-D', '../UniXNU-uke'])
+          ctx = config.Context(args)
+          src = Ipsw(ctx)
+          work = Path(os.environ['UD_WORK']); work.mkdir(parents=True, exist_ok=True)
+          root = ctx.board['root']
+          windows = [
+              ('OS', 'OS', root['os_volume_uuid'], root['os_image_sha256']),
+              ('SystemOS', 'Cryptex1,SystemOS', root['systemos_volume_uuid'], root['systemos_image_sha256']),
+              ('App', 'Cryptex1,AppOS', root['app_volume_uuid'], root['app_image_sha256']),
+          ]
+          meta = {}
+          for name, comp, uuid, pin in windows:
+              dmg = src.disk_image(comp)            # extract + decrypt (patched ipsw.py: pure Go on Linux)
+              print(f'{name}: decrypted dmg {dmg.name} ({dmg.stat().st_size} B)', flush=True)
+              img = Image(str(dmg))
+              raw = work / f'{name}.raw'
+              h = hashlib.sha256()
+              with open(raw, 'wb') as f:
+                  for block in img.blocks():
+                      f.write(block); h.update(block)
+              print(f'{name}: raw {img.size} B sha256 {h.hexdigest()}', flush=True)
+              meta[name] = {'raw': str(raw), 'uuid': uuid, 'size': img.size,
+                            'sha256': h.hexdigest(), 'pin': pin}
+              # free the encrypted archive (records stay; disk_image validates the plain dmg)
+              aea = dmg.parent / (dmg.name + '.aea')
+              if aea.is_file():
+                  aea.unlink()
+          (work / 'windows.json').write_text(json.dumps(meta, indent=2))
+          print('decoded windows:', {k: v['size'] for k, v in meta.items()})
+          PY
+          df -h /mnt
+
+      - name: Select defconfig and assemble the build tree
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig uke-macos_defconfig -D ../UniXNU-uke
+          ./unixnu tree -D ../UniXNU-uke
+          OUT=$(./unixnu status --json -D ../UniXNU-uke | python3 -c 'import json,sys;print(json.load(sys.stdin)["output"])')
+          echo "UKE_OUT=$OUT" >> "$GITHUB_ENV"
+          echo "UKE_TREE=$OUT/tree" >> "$GITHUB_ENV"
+
+      - name: Patch VerifiedRoot check.py for Linux (plain clang .so, skip iOS cross-compile)
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          p = Path('kits/VerifiedRoot/tests/check.py')
+          s = p.read_text()
+          old = "['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-dynamiclib',"
+          new = "['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',"
+          assert old in s, 'check.py host compile line not found'
+          s = s.replace(old, new, 1)
+          # drop the macOS-only iOS cross-compile sanity check (needs xcrun + iphoneos SDK)
+          s = s.replace("sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()\n", "")
+          s = re.sub(r"subprocess\.run\(\['xcrun', 'clang', '-target', 'arm64-apple-ios17\.0'.*?'verified-root-arm64\.o'\], check=True\)\n",
+                     "", s, flags=re.S)
+          assert 'xcrun' not in s, 'xcrun still present after patch'
+          p.write_text(s)
+          print('patched check.py for Linux host build')
+          PY
+
+      - name: Generate and gate the three root-policy block tables
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          TREE="${UKE_TREE}"
+          python3 - "$TREE" <<'PY'
+          import json, os, subprocess, sys, hashlib
+          from pathlib import Path
+          tree = Path(sys.argv[1])
+          meta = json.loads((Path(os.environ['UD_WORK']) / 'windows.json').read_text())
+          pol_tmp = Path(os.environ['UD_WORK']) / 'policies'
+          cmd = [sys.executable, 'scripts/make-root-policies.py', '--tree', str(tree), '--output', str(pol_tmp)]
+          for name in ('OS', 'SystemOS', 'App'):
+              w = meta[name]
+              cmd += ['--window', f"{name}={w['raw']}:{w['uuid']}"]
+          subprocess.run(cmd, check=True)
+          # Gate: each regenerated table must byte-match the committed signed header's table_sha256
+          # (header layout: image_hash[56:88], table_hash[88:120]); the table is key-independent.
+          committed = Path('../UniXNU-uke/scripts/policies/26C5035r')
+          dest = tree / 'scripts/policies/26C5035r'
+          for name in ('OS', 'SystemOS', 'App'):
+              table = tree / f'build/verified-root-{name}/hashes.bin'
+              hdr = (committed / name / 'manifest.header.bin').read_bytes()
+              want = hdr[88:120]
+              got = hashlib.sha256(table.read_bytes()).digest()
+              if got != want:
+                  raise SystemExit(f'{name}: regenerated table sha256 {got.hex()} != committed header {want.hex()}')
+              dest.mkdir(parents=True, exist_ok=True)
+              (dest / name).mkdir(parents=True, exist_ok=True)
+              (dest / name / 'hashes.bin').write_bytes(table.read_bytes())
+              print(f'{name}: table {table.stat().st_size} B matches committed header table_sha256 {want.hex()}')
+          print('all three root tables gated against the kernel headers')
+          PY
+          # free the raw images (the dmg cache feeds the userdata build)
+          rm -f "$UD_WORK"/OS.raw "$UD_WORK"/SystemOS.raw "$UD_WORK"/App.raw
+          df -h /mnt
+
+      - name: Build the userdata-root image
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu build userdata -D ../UniXNU-uke
+          IMG="${UKE_OUT}/userdata/userdata-root.img"
+          test -f "$IMG"
+          ls -lh "$IMG" "${UKE_OUT}/userdata/userdata-root.json"
+          sha256sum "$IMG" | tee "${UKE_OUT}/userdata/userdata-root.img.sha256"
+          echo "USERDATA_IMG=$IMG" >> "$GITHUB_ENV"
+          df -h /mnt
+
+      - name: Split the image into <=8 GiB shards and record reassembly metadata
+        run: |
+          set -euo pipefail
+          IMG="${USERDATA_IMG}"
+          SHARD_DIR="${UD_WORK}/shards"
+          mkdir -p "$SHARD_DIR"
+          # free the dmg cache before splitting to keep peak disk low
+          rm -rf "${UNIXNU_OUT}/ipsw" || true
+          split -b 8G -d -a 2 "$IMG" "$SHARD_DIR/userdata-root.img.part-"
+          ( cd "$SHARD_DIR" && sha256sum userdata-root.img.part-* > shards.sha256 )
+          FULL_SHA=$(awk '{print $1}' "${UKE_OUT}/userdata/userdata-root.img.sha256")
+          SIZE=$(stat -c %s "$IMG")
+          python3 - "$SHARD_DIR" "$FULL_SHA" "$SIZE" <<'PY'
+          import json, sys, os
+          from pathlib import Path
+          shard_dir, full_sha, size = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+          parts = sorted(p.name for p in shard_dir.glob('userdata-root.img.part-*'))
+          meta = {'image': 'userdata-root.img', 'image_bytes': size, 'image_sha256': full_sha,
+                  'parts': parts, 'reassemble_posix': 'cat userdata-root.img.part-* > userdata-root.img',
+                  'reassemble_windows': 'copy /b userdata-root.img.part-00+userdata-root.img.part-01+userdata-root.img.part-02 userdata-root.img',
+                  'flash_command': 'fastboot -S 256M flash userdata userdata-root.img',
+                  'hardware_tested': False}
+          (shard_dir / 'reassemble.json').write_text(json.dumps(meta, indent=2))
+          print(json.dumps(meta, indent=2))
+          PY
+          cp "${UKE_OUT}/userdata/userdata-root.json" "$SHARD_DIR/userdata-root.json"
+          ls -lh "$SHARD_DIR"
+
+      - name: Upload shard 00
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-userdata-shard-00
+          path: ${{ env.UD_WORK }}/shards/userdata-root.img.part-00
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload shard 01
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-userdata-shard-01
+          path: ${{ env.UD_WORK }}/shards/userdata-root.img.part-01
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload shard 02
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-userdata-shard-02
+          path: ${{ env.UD_WORK }}/shards/userdata-root.img.part-02
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload reassembly metadata and report
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-userdata-manifest
+          path: |
+            ${{ env.UD_WORK }}/shards/reassemble.json
+            ${{ env.UD_WORK }}/shards/shards.sha256
+            ${{ env.UD_WORK }}/shards/userdata-root.json
+          if-no-files-found: error
+          retention-days: 7
