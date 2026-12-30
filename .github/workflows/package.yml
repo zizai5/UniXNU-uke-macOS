@@ -55,14 +55,15 @@ jobs:
           path: device
           submodules: recursive
 
-      # The driver. Pinned: profiles/os/macos-27.3-uke (the profile [board] os_profile names) exists in
-      # this fork only; upstream UniXNU/UniXNU carries macos-27.3-26C5035r and no uke profile. The commit
-      # is the fork's macos tip of 2026-11-11.
+      # The driver. Follows the macos branch tip like build-kernel-min / build-kernel-linux do:
+      # profiles/os/macos-27.3-uke exists in this fork only (upstream UniXNU/UniXNU carries
+      # macos-27.3-26C5035r and no uke profile). The old pin 1b9e53a2 (2026-11-11) predates the
+      # cshash-timebase-fixup XNU patch and fails "patch does not apply" on bsd/kern/ubc_subr.c.
       - name: Check out UniXNU
         uses: actions/checkout@v4
         with:
           repository: TongHuaQWQ/UniXNU
-          ref: 1b9e53a2e38b80a716c920d438b28b8d55bfe2cc
+          ref: macos
           path: UniXNU
           submodules: recursive
 
