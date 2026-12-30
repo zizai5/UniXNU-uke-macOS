@@ -43,7 +43,7 @@ jobs:
 
   package:
     needs: prepare-firmware
-    runs-on: macos-26
+    runs-on: macos-latest
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
