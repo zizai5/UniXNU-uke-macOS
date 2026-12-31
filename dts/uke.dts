@@ -93,7 +93,7 @@
 // UniXNU-sheng/dts/sheng.dts:35-42 (macOS) and Allenwdk/UniXNU-uke/dts/uke.dts (iPadOS).
 // Native 26C5035r 3-tier AMP (HAS_MCORE=1, MAX_CPU_CLUSTERS=3):
 // CPUs 0-2 = E (3x A520), CPUs 3-7 = P (4x A720 + 1x Cortex-X4 prime); the core DT compiler
- * accepts only E/P, so the A720 cluster is declared performance.
+// accepts only E/P, so the A720 cluster is declared performance.
 &cpu0 { unixnu,cluster-type = "E"; };
 &cpu1 { unixnu,cluster-type = "E"; };
 &cpu2 { unixnu,cluster-type = "E"; };
