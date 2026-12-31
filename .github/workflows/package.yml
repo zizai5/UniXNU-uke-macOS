@@ -154,6 +154,17 @@ jobs:
           actual=$(shasum -a 256 "$seed" | awk '{print $1}')
           [ "$expected" = "$actual" ] || { echo "data seed sha256 mismatch: expected $expected got $actual"; exit 1; }
           echo "DATA_SEED=$seed" >> "$GITHUB_ENV"
+
+      # build-ath11k-wifi.py / prepare-ath11k.py and the QcomIris display archive read the locked
+      # Linux driver sources from drivers/*/deps; build-kernel-linux.yml fetches them explicitly and
+      # the macOS package path must too, else prepare-ath11k.py fails on the missing deps checkout.
+      - name: Fetch locked WiFi/display Linux driver sources
+        working-directory: device
+        run: |
+          set -euo pipefail
+          python3 drivers/Ath12kWifi/tools/fetch-sources.py
+          python3 drivers/QcomIris/tools/fetch-sources.py
+
       - name: package
         working-directory: device
         env:
