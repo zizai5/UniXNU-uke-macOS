@@ -165,6 +165,12 @@ jobs:
           python3 drivers/Ath12kWifi/tools/fetch-sources.py
           python3 drivers/QcomIris/tools/fetch-sources.py
 
+      - name: Extract uke UEFI DXE binaries and RawFiles from the Xiaomi CDN Recovery ROM
+        working-directory: device
+        run: |
+          set -euo pipefail
+          python3 scripts/extract-uefi-binaries.py --rom cn --out ../uefi-uke/Binaries/uke
+
       - name: package
         working-directory: device
         env:
